@@ -1,0 +1,118 @@
+name: nakama release
+
+# Сборка pi-acp для nakama: ветка nakama (наши правки и этот слой) накладывается на свежий
+# upstream main, проходит проверки upstream и свою, затем публикуется релиз с архивом,
+# sha256 и описанием версии (pi-acp.json). Новый релиз только при новом upstream или новых
+# своих коммитах. Ветку после rebase не пушим: релиз помечен коммитом ветки nakama, а
+# upstream указан в описании версии.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: nakama-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: nakama
+          fetch-depth: 0
+
+      - name: Наложить ветку nakama на upstream main
+        id: rebase
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/regadas/pi-acp.git
+          git fetch --no-tags upstream main
+          ours=$(git rev-parse HEAD)
+          upstream=$(git rev-parse upstream/main)
+          git rebase --onto upstream/main "$(git merge-base HEAD upstream/main)"
+          {
+            echo "ours=$ours"
+            echo "upstream=$upstream"
+            echo "tag=nakama-${upstream:0:7}-${ours:0:7}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Такой релиз уже есть?
+        id: exists
+        run: |
+          if gh release view '${{ steps.rebase.outputs.tag }}' > /dev/null 2>&1; then
+            echo "Релиз ${{ steps.rebase.outputs.tag }} уже опубликован"
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v7
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          node-version: '24.x'
+          cache: npm
+
+      - name: Проверки upstream
+        if: steps.exists.outputs.skip != 'true'
+        id: pi
+        run: |
+          # Версия pi та же, что в CI upstream: без своей настройки, которую пришлось бы обновлять.
+          pi_version=$(grep -oE 'pi-coding-agent@[0-9][0-9.]*' .github/workflows/ci.yml | head -1 | cut -d@ -f2)
+          test -n "$pi_version"
+          echo "version=$pi_version" >> "$GITHUB_OUTPUT"
+          npm ci
+          npm run validate
+          npm install --global "@earendil-works/pi-coding-agent@$pi_version"
+          npm run smoke
+          npm run eval:acp
+
+      - name: Сборка и проверка для nakama
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          npx tsup --config nakama/tsup.config.ts
+          node nakama/check.mjs
+          node nakama/package.mjs '${{ steps.rebase.outputs.tag }}' '${{ steps.rebase.outputs.upstream }}' '${{ steps.rebase.outputs.ours }}' '${{ steps.pi.outputs.version }}'
+
+      - name: Релиз
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.rebase.outputs.tag }}
+          OURS: ${{ steps.rebase.outputs.ours }}
+          UPSTREAM: ${{ steps.rebase.outputs.upstream }}
+          PI: ${{ steps.pi.outputs.version }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          {
+            echo "pi-acp $version для nakama: одним файлом, без node_modules (\`node pi-acp/index.js\`)."
+            echo
+            echo "- upstream: [regadas/pi-acp@${UPSTREAM:0:7}](https://github.com/regadas/pi-acp/commit/$UPSTREAM)"
+            echo "- проверено с pi $PI"
+            echo "- sha256: \`$(cut -d' ' -f1 .dist/nakama-release/*.sha256)\`"
+            echo
+            echo "Свои коммиты поверх upstream:"
+            echo
+            git log --format='- %s' upstream/main..HEAD
+          } > .dist/notes.md
+          gh release create "$TAG" --target "$OURS" --title "pi-acp $version ($(date -u +%F), upstream ${UPSTREAM:0:7})" \
+            --notes-file .dist/notes.md .dist/nakama-release/*
+
+      - name: Сообщить о сбое
+        if: failure()
+        run: |
+          title='nakama release: сборка не прошла'
+          url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Снова не прошла: $url"
+          else
+            gh issue create --title "$title" --body "Прежний релиз остаётся в силе. Запуск: $url"
+          fi
